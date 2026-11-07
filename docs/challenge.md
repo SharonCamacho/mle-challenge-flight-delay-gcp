@@ -98,3 +98,273 @@ make model-test
 ```
 
 Result: 40 passed (model, config, local/GCS/BigQuery connectors and the GCP mixin).
+
+## Part II: Data Infrastructure
+
+All GCP resources are created by `infra/bootstrap.sh` (`gcloud`/`bq` CLI only, no web
+console). The script is **idempotent** (safe to run repeatedly) and works in a fresh
+project. The project ID is never hardcoded: it comes from `PROJECT_ID` or from
+`gcloud config`, and every resource name is derived from it.
+
+```bash
+./infra/bootstrap.sh
+```
+
+### What it creates
+
+| Resource | Name | Purpose |
+|---|---|---|
+| APIs | run, bigquery, storage, artifactregistry, iam, iamcredentials, cloudresourcemanager, cloudbuild | Needed by the pipelines and the build |
+| Service account | `mle-challenge-sa` | The **single** identity used for deployment, jobs and builds |
+| Bucket | `<project>-mle-input` | Holds `data.csv` and `serving_input.csv` |
+| Bucket | `<project>-mle-artifacts` | Trained models and their `metadata.json` |
+| BigQuery dataset | `mle_challenge` | Same region as the buckets |
+| BigQuery table | `raw_flights` | Training data (68,206 rows), loaded from `data.csv` |
+| BigQuery table | `serving_input` | Serving data (100 rows), loaded from `serving_input.csv` |
+| Artifact Registry | `mle-challenge` | Docker images of the jobs and the API |
+
+The `predictions` table is not created here: the serving pipeline creates it on each
+run (`WRITE_TRUNCATE`).
+
+### Service account roles
+
+`run.admin`, `bigquery.dataEditor`, `bigquery.jobUser`, `storage.objectAdmin`,
+`artifactregistry.writer`, `cloudbuild.builds.builder`, `logging.logWriter` and
+`iam.serviceAccountUser`. No JSON key is ever created.
+
+### Decision: explicit BigQuery schema
+
+`bq load --autodetect` fails on `data.csv`: `Vlo-I` and `Vlo-O` (flight numbers) hold
+mixed values such as `"166.0"` or letters, so BigQuery infers `INT64` and rejects the
+file. The script declares the schema explicitly (flight numbers as `STRING`, dates as
+`DATETIME`, `DIA/MES/AÑO` as `INTEGER`) and keeps the original column names
+(`Fecha-I`, `AÑO`, ...), which the model expects.
+
+## Part III: Training Pipeline
+
+`challenge/training.py` is the entry point of a Cloud Run Job. It reads the raw
+flights, trains the `DelayModel`, evaluates it and stores the artifact.
+
+### Steps
+
+| Step | What it does |
+|---|---|
+| `step_load_data` | `model.load_data()` through the injected reader: BigQuery (`raw_flights`) in `gcp` mode, `data/data.csv` in `local` mode |
+| `step_preprocess` | `model.preprocess(..., target_column="delay")` |
+| `step_train` | Splits the data (67% train / 33% validation, stratified, `random_state=42`), fits the model and returns validation metrics |
+| `step_save` | `model.save()` to GCS (or `artifacts/` locally) and writes `metadata.json` next to the model |
+
+`main()` chains the four steps and returns the artifact URI. Each step is a plain
+function that receives the model, so each one is unit-tested in isolation, and
+`main()` only decides which reader and store to inject based on `DEPLOYMENT_MODE`.
+
+### Artifacts and versioning
+
+Every run gets a 12-character `run_id` that is the model version:
+
+```
+gs://<project>-mle-artifacts/
+    latest.txt                 <- run_id of the most recent run
+    <run_id>/model.joblib
+    <run_id>/metadata.json     <- {"version": ..., "metrics": {...}}
+```
+
+`metadata.json` is what the control API (Part V) will return from
+`POST /pipeline/train`. Old versions are kept, so a previous model can be restored
+by loading its `run_id`.
+
+### Evaluation
+
+The model is trained on the training split only, and the metrics come from the
+held-out split, so they describe exactly the artifact that is stored. Reference run
+(local and Cloud Run Job gave identical numbers):
+
+| Metric (delayed class) | Value |
+|---|---|
+| Recall | 0.69 |
+| Precision | 0.25 |
+| F1 | 0.36 |
+
+Precision is low by design: class balancing trades precision for recall, which is
+the acceptance criterion of this challenge.
+
+### Deployment
+
+The image is built on **Cloud Build**, so no local Docker is needed, and it runs as
+the same single service account used for the rest of the infrastructure.
+
+```bash
+./infra/bootstrap.sh                          # once: APIs, service account, buckets, tables
+./infra/deploy_jobs.sh training --execute     # build, push, deploy and run the job
+```
+
+- `Dockerfile.training`: `python:3.12-slim`, `uv` pinned, dependencies installed
+  from `uv.lock` (`--frozen`) in a separate layer so code changes rebuild fast.
+- `infra/cloudbuild.yaml`: builds and pushes the image to Artifact Registry.
+- `infra/deploy_jobs.sh`: builds, then `gcloud run jobs deploy` with the service
+  account and environment variables (project, bucket, dataset). The project ID is
+  taken from the environment or `gcloud config`, never hardcoded.
+
+It is a Cloud Run **Job** (not a Service) because training is a finite task: it
+needs no HTTP server, runs longer than a typical request and is billed only while
+it executes.
+
+### Tests
+
+```bash
+make training-local        # full pipeline locally, no GCP credentials
+uv run pytest tests/pipelines/test_training.py
+```
+
+Note: the provided `tests/pipelines/test_training.py` used `FEATURES_COLS` without
+importing it (a `NameError` for any implementation), so the missing
+`from challenge.model import FEATURES_COLS` line was added. No test logic was changed.
+
+## Part IV: Serving Pipeline
+
+`challenge/serving.py` is the batch-inference Cloud Run Job. It loads the latest
+trained model, scores a set of flights and writes the predictions to BigQuery.
+
+### Steps
+
+| Step | What it does |
+|---|---|
+| `step_load_model` | Loads the model referenced by `latest.txt` from GCS (`gcp`) or `artifacts/` (`local`) |
+| `step_load_data` | Reads `serving_input.csv` through the reader: `GCSCSVClient` in `gcp` mode, `LocalCSVClient` locally |
+| `step_preprocess` | `model.preprocess(data)`: same feature schema as training |
+| `step_predict` | `model.predict(features)`: one 0/1 prediction per flight |
+
+`main()` then calls `reader.write(predictions, identifiers)`, where the identifiers are
+the `OPERA`, `TIPOVUELO` and `MES` columns of each flight. In `gcp` mode that writes
+the `predictions` table in BigQuery (`WRITE_TRUNCATE`, explicit schema); locally it
+writes `artifacts/predictions.csv`. The job is stateless: every execution loads the
+newest model, so a new training run is picked up automatically.
+
+### Output
+
+| Column | Type |
+|---|---|
+| `OPERA` | STRING |
+| `TIPOVUELO` | STRING |
+| `MES` | INTEGER |
+| `prediction` | INTEGER (0 = on time, 1 = delayed) |
+
+Reference run on the 100 flights of `serving_input.csv`: 48 predicted on time and 52
+delayed, identical locally and in the Cloud Run Job.
+
+### Deployment
+
+Same flow as training: the image is built on Cloud Build and runs as the same service
+account.
+
+```bash
+./infra/deploy_jobs.sh serving --execute
+```
+
+`Dockerfile.serving` differs from `Dockerfile.training` only in its entry point
+(`python -m challenge.serving`). The job receives the project, both buckets, the
+dataset and the table names as environment variables.
+
+### Tests
+
+```bash
+make serving-local         # needs a trained model: run `make training-local` first
+uv run pytest tests/pipelines
+```
+
+Result: 48 passed across `tests/pipelines` and `tests/model`.
+
+## Part V: Pipeline Control API
+
+`challenge/api/api.py` is a FastAPI service (Cloud Run **Service**) that acts as the
+control plane of the two pipelines: it triggers the Cloud Run Jobs, waits for them
+and exposes the results.
+
+### Endpoints
+
+| Method | Path | Behavior |
+|---|---|---|
+| `GET` | `/health` | `{"status": "ok"}` |
+| `POST` | `/pipeline/train` | Runs the training job synchronously; returns the model version and validation metrics |
+| `POST` | `/pipeline/predict` | Runs the serving job synchronously; returns the first 10 predictions |
+| `GET` | `/pipeline/predict/results` | Paginated read of the predictions table |
+
+`GET /pipeline/predict/results` accepts `page` (>= 1), `page_size` (1-1000) and the
+optional comma-separated filters `opera`, `tipovuelo` and `mes`
+(e.g. `?opera=Grupo+LATAM,Sky+Airline&mes=7,12`). It returns
+`total_predictions` (rows matching the filters), `predictions`, `page` and
+`page_size`. Each prediction has `OPERA`, `TIPOVUELO`, `MES` and `predicted_delay`.
+
+Example `POST /pipeline/train` response:
+
+```json
+{
+  "model_display_name": "delay-classifier",
+  "version": "c3ecad3b5bb8",
+  "pipeline_job_id": "mle-training-hvgdq",
+  "metrics": {"recall_delayed": 0.69, "precision_delayed": 0.25, "f1_delayed": 0.36,
+              "n_train": 45698, "n_validation": 22508}
+}
+```
+
+`pipeline_job_id` is the short Cloud Run execution name (not the full resource path,
+which would expose the project ID through a public endpoint).
+
+### Errors
+
+| Case | Status |
+|---|---|
+| `train` and `raw_flights` is empty | `422` |
+| `predict` and no model has been trained yet | `422` |
+| `mes` is not a list of integers between 1 and 12 | `422` |
+| A pipeline run fails | `500` with `{"error": ..., "details": ...}` |
+
+### How it works
+
+- **GCP mode:** the API runs the Cloud Run Job through the Cloud Run client library and
+  blocks until the execution finishes (up to 840 s; the service request timeout is
+  900 s). Version and metrics come from the `metadata.json` written by the training
+  job, so the response describes the model that was actually trained. Predictions are
+  read from BigQuery with parameterised queries (no string interpolation of filters).
+- **Local mode** (`make run-api-local`): the same endpoints run the pipelines
+  in-process and read `artifacts/predictions.csv`, so the whole system can be tried
+  without GCP.
+
+### Design decisions
+
+- The train and predict endpoints are plain `def`, not `async def`. They block while a
+  job runs, so FastAPI executes them in worker threads and `/health` stays responsive.
+- Results are cached for 30 seconds (and cleared after every `POST /pipeline/predict`).
+  The table only changes when the serving job runs, so repeated identical reads do not
+  hit BigQuery.
+- Reading results before the first serving run returns an empty page instead of an
+  error: the serving job creates the predictions table on its first run.
+
+### Deployment
+
+```bash
+./infra/deploy_api.sh            # MIN_INSTANCES=1 keeps one instance warm
+```
+
+Builds the image on Cloud Build, deploys the service with the single service account
+and public access, and prints the URL. The service receives the project, buckets,
+dataset and table names as environment variables; nothing is hardcoded.
+
+### Tests
+
+```bash
+make api-test                                          # 14 passed
+make stress-test STRESS_URL=<API_URL>                  # against the deployed service
+```
+
+Stress test (Locust, 100 users, 60 s, deployed service):
+
+| Metric | Result |
+|---|---|
+| Requests | 12,140 |
+| Failures | 0 (0.00%) |
+| Median / P95 / P99 | 110 ms / 220 ms / 590 ms |
+| Throughput | ~208 req/s |
+
+The maximum (about 4.3 s) happens while Cloud Run starts and scales instances at the
+beginning of the test.

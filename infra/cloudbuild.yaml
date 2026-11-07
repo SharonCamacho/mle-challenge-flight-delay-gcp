@@ -1,0 +1,26 @@
+# Builds one pipeline image on Cloud Build (no local Docker needed).
+# Used by infra/deploy_jobs.sh; substitutions are passed from there.
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - -f
+      - ${_DOCKERFILE}
+      - -t
+      - ${_IMAGE}:${_TAG}
+      - -t
+      - ${_IMAGE}:latest
+      - .
+
+images:
+  - ${_IMAGE}:${_TAG}
+  - ${_IMAGE}:latest
+
+substitutions:
+  _DOCKERFILE: Dockerfile.training
+  _IMAGE: ""
+  _TAG: dev
+
+options:
+  # Required when the build runs as a user-specified service account.
+  logging: CLOUD_LOGGING_ONLY

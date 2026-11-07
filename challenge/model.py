@@ -14,7 +14,7 @@ from challenge.connectors.protocols import (
 
 # Top 10 features by importance (XGBoost feature importance from the DS notebook).
 # Reducing to these does not hurt model quality, and it fixes the serving schema.
-TOP_10_FEATURES = [
+FEATURES_COLS = [
     "OPERA_Latin American Wings",
     "MES_7",
     "MES_10",
@@ -200,7 +200,7 @@ class DelayModel(GCPModelMixin, BaseDelayModel):
             ],
             axis=1,
         )
-        features = features.reindex(columns=TOP_10_FEATURES, fill_value=0).astype(int)
+        features = features.reindex(columns=FEATURES_COLS, fill_value=0).astype(int)
 
         if target_column is None:
             return features
