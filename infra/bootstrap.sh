@@ -53,6 +53,7 @@ gcloud services enable \
   iam.googleapis.com \
   iamcredentials.googleapis.com \
   cloudresourcemanager.googleapis.com \
+  cloudbuild.googleapis.com \
   --project="${PROJECT_ID}"
 
 # ---------------------------------------------------------------------------
@@ -71,6 +72,8 @@ for ROLE in \
   bigquery.jobUser \
   storage.objectAdmin \
   artifactregistry.writer \
+  cloudbuild.builds.builder \
+  logging.logWriter \
   iam.serviceAccountUser; do
   gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
     --member="serviceAccount:${SA_EMAIL}" \
