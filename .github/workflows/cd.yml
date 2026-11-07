@@ -1,0 +1,84 @@
+name: Continuous Delivery
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Never run two deployments at once; let a running one finish.
+concurrency:
+  group: cd-production
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    name: Tests
+    uses: ./.github/workflows/ci.yml
+
+  deploy-jobs:
+    name: Deploy ${{ matrix.pipeline }} job
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # OIDC token for Workload Identity Federation
+    strategy:
+      fail-fast: true
+      matrix:
+        pipeline: [training, serving]
+    env:
+      PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      REGION: ${{ vars.GCP_REGION }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (keyless)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      # Builds the image on Cloud Build, pushes it to Artifact Registry and
+      # deploys the Cloud Run Job (same script used by hand).
+      - name: Build and deploy job
+        run: bash infra/deploy_jobs.sh ${{ matrix.pipeline }}
+
+  deploy-api:
+    name: Deploy API service
+    needs: deploy-jobs
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      REGION: ${{ vars.GCP_REGION }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (keyless)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Build and deploy API
+        run: bash infra/deploy_api.sh
+
+      - name: Smoke test
+        run: |
+          URL="$(gcloud run services describe mle-api \
+            --region "${REGION}" --project "${PROJECT_ID}" --format='value(status.url)')"
+          curl --fail --silent --show-error \
+            --retry 5 --retry-delay 5 --retry-all-errors "${URL}/health"

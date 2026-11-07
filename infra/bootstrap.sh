@@ -74,6 +74,7 @@ for ROLE in \
   artifactregistry.writer \
   cloudbuild.builds.builder \
   logging.logWriter \
+  serviceusage.serviceUsageConsumer \
   iam.serviceAccountUser; do
   gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
     --member="serviceAccount:${SA_EMAIL}" \
@@ -146,6 +147,50 @@ if ! gcloud artifacts repositories describe "${AR_REPOSITORY}" \
 fi
 
 # ---------------------------------------------------------------------------
+# 6. Workload Identity Federation: lets GitHub Actions deploy without JSON keys
+# ---------------------------------------------------------------------------
+# Repository allowed to impersonate the service account ("owner/name"). Defaults to
+# the `origin` remote; set GITHUB_REPOSITORY to override.
+GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-$(git -C "${ROOT_DIR}" remote get-url origin 2>/dev/null \
+  | sed -E 's#(git@github.com:|https://github.com/)##; s#\.git$##' || true)}"
+WIF_POOL="${WIF_POOL:-github-pool}"
+WIF_PROVIDER="${WIF_PROVIDER:-github-provider}"
+PROJECT_NUMBER="$(gcloud projects describe "${PROJECT_ID}" --format='value(projectNumber)')"
+WIF_PROVIDER_NAME=""
+
+if [[ -z "${GITHUB_REPOSITORY}" ]]; then
+  log "Skipping Workload Identity Federation (set GITHUB_REPOSITORY=owner/repo to enable it)"
+else
+  log "Workload Identity Federation for ${GITHUB_REPOSITORY}"
+  if ! gcloud iam workload-identity-pools describe "${WIF_POOL}" \
+    --location=global --project="${PROJECT_ID}" >/dev/null 2>&1; then
+    gcloud iam workload-identity-pools create "${WIF_POOL}" \
+      --location=global --project="${PROJECT_ID}" \
+      --display-name="GitHub Actions"
+  fi
+
+  # The attribute condition restricts the provider to this single repository.
+  if ! gcloud iam workload-identity-pools providers describe "${WIF_PROVIDER}" \
+    --workload-identity-pool="${WIF_POOL}" \
+    --location=global --project="${PROJECT_ID}" >/dev/null 2>&1; then
+    gcloud iam workload-identity-pools providers create-oidc "${WIF_PROVIDER}" \
+      --workload-identity-pool="${WIF_POOL}" \
+      --location=global --project="${PROJECT_ID}" \
+      --issuer-uri="https://token.actions.githubusercontent.com" \
+      --attribute-mapping="google.subject=assertion.sub,attribute.repository=assertion.repository" \
+      --attribute-condition="assertion.repository=='${GITHUB_REPOSITORY}'"
+  fi
+
+  gcloud iam service-accounts add-iam-policy-binding "${SA_EMAIL}" \
+    --project="${PROJECT_ID}" \
+    --role="roles/iam.workloadIdentityUser" \
+    --member="principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${WIF_POOL}/attribute.repository/${GITHUB_REPOSITORY}" \
+    >/dev/null
+
+  WIF_PROVIDER_NAME="projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${WIF_POOL}/providers/${WIF_PROVIDER}"
+fi
+
+# ---------------------------------------------------------------------------
 # Resumen: valores para el .env / --set-env-vars de Cloud Run
 # ---------------------------------------------------------------------------
 log "Listo. Variables de entorno para la aplicacion:"
@@ -159,3 +204,13 @@ BQ_DATASET=${BQ_DATASET}
 BQ_RAW_TABLE=${BQ_RAW_TABLE}
 BQ_PREDICTIONS_TABLE=predictions
 EOF
+
+if [[ -n "${WIF_PROVIDER_NAME}" ]]; then
+  log "GitHub repository variables for the CD workflow (Settings > Secrets and variables > Actions > Variables):"
+  cat <<EOF
+GCP_PROJECT_ID=${PROJECT_ID}
+GCP_REGION=${REGION}
+GCP_SERVICE_ACCOUNT=${SA_EMAIL}
+GCP_WORKLOAD_IDENTITY_PROVIDER=${WIF_PROVIDER_NAME}
+EOF
+fi
