@@ -99,6 +99,47 @@ make model-test
 
 Result: 40 passed (model, config, local/GCS/BigQuery connectors and the GCP mixin).
 
+## Part II: Data Infrastructure
+
+All GCP resources are created by `infra/bootstrap.sh` (`gcloud`/`bq` CLI only, no web
+console). The script is **idempotent** (safe to run repeatedly) and works in a fresh
+project. The project ID is never hardcoded: it comes from `PROJECT_ID` or from
+`gcloud config`, and every resource name is derived from it.
+
+```bash
+./infra/bootstrap.sh
+```
+
+### What it creates
+
+| Resource | Name | Purpose |
+|---|---|---|
+| APIs | run, bigquery, storage, artifactregistry, iam, iamcredentials, cloudresourcemanager, cloudbuild | Needed by the pipelines and the build |
+| Service account | `mle-challenge-sa` | The **single** identity used for deployment, jobs and builds |
+| Bucket | `<project>-mle-input` | Holds `data.csv` and `serving_input.csv` |
+| Bucket | `<project>-mle-artifacts` | Trained models and their `metadata.json` |
+| BigQuery dataset | `mle_challenge` | Same region as the buckets |
+| BigQuery table | `raw_flights` | Training data (68,206 rows), loaded from `data.csv` |
+| BigQuery table | `serving_input` | Serving data (100 rows), loaded from `serving_input.csv` |
+| Artifact Registry | `mle-challenge` | Docker images of the jobs and the API |
+
+The `predictions` table is not created here: the serving pipeline creates it on each
+run (`WRITE_TRUNCATE`).
+
+### Service account roles
+
+`run.admin`, `bigquery.dataEditor`, `bigquery.jobUser`, `storage.objectAdmin`,
+`artifactregistry.writer`, `cloudbuild.builds.builder`, `logging.logWriter` and
+`iam.serviceAccountUser`. No JSON key is ever created.
+
+### Decision: explicit BigQuery schema
+
+`bq load --autodetect` fails on `data.csv`: `Vlo-I` and `Vlo-O` (flight numbers) hold
+mixed values such as `"166.0"` or letters, so BigQuery infers `INT64` and rejects the
+file. The script declares the schema explicitly (flight numbers as `STRING`, dates as
+`DATETIME`, `DIA/MES/AÑO` as `INTEGER`) and keeps the original column names
+(`Fecha-I`, `AÑO`, ...), which the model expects.
+
 ## Part III: Training Pipeline
 
 `challenge/training.py` is the entry point of a Cloud Run Job. It reads the raw
@@ -178,3 +219,57 @@ uv run pytest tests/pipelines/test_training.py
 Note: the provided `tests/pipelines/test_training.py` used `FEATURES_COLS` without
 importing it (a `NameError` for any implementation), so the missing
 `from challenge.model import FEATURES_COLS` line was added. No test logic was changed.
+
+## Part IV: Serving Pipeline
+
+`challenge/serving.py` is the batch-inference Cloud Run Job. It loads the latest
+trained model, scores a set of flights and writes the predictions to BigQuery.
+
+### Steps
+
+| Step | What it does |
+|---|---|
+| `step_load_model` | Loads the model referenced by `latest.txt` from GCS (`gcp`) or `artifacts/` (`local`) |
+| `step_load_data` | Reads `serving_input.csv` through the reader: `GCSCSVClient` in `gcp` mode, `LocalCSVClient` locally |
+| `step_preprocess` | `model.preprocess(data)`: same feature schema as training |
+| `step_predict` | `model.predict(features)`: one 0/1 prediction per flight |
+
+`main()` then calls `reader.write(predictions, identifiers)`, where the identifiers are
+the `OPERA`, `TIPOVUELO` and `MES` columns of each flight. In `gcp` mode that writes
+the `predictions` table in BigQuery (`WRITE_TRUNCATE`, explicit schema); locally it
+writes `artifacts/predictions.csv`. The job is stateless: every execution loads the
+newest model, so a new training run is picked up automatically.
+
+### Output
+
+| Column | Type |
+|---|---|
+| `OPERA` | STRING |
+| `TIPOVUELO` | STRING |
+| `MES` | INTEGER |
+| `prediction` | INTEGER (0 = on time, 1 = delayed) |
+
+Reference run on the 100 flights of `serving_input.csv`: 48 predicted on time and 52
+delayed, identical locally and in the Cloud Run Job.
+
+### Deployment
+
+Same flow as training: the image is built on Cloud Build and runs as the same service
+account.
+
+```bash
+./infra/deploy_jobs.sh serving --execute
+```
+
+`Dockerfile.serving` differs from `Dockerfile.training` only in its entry point
+(`python -m challenge.serving`). The job receives the project, both buckets, the
+dataset and the table names as environment variables.
+
+### Tests
+
+```bash
+make serving-local         # needs a trained model: run `make training-local` first
+uv run pytest tests/pipelines
+```
+
+Result: 48 passed across `tests/pipelines` and `tests/model`.

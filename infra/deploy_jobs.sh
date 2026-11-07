@@ -7,15 +7,15 @@
 # Prerequisites: ./infra/bootstrap.sh already ran and `gcloud auth login` is done.
 #
 # Usage:
-#   ./infra/deploy_jobs.sh training            # build + push + deploy
-#   ./infra/deploy_jobs.sh training --execute  # ... and run it, waiting for the result
+#   ./infra/deploy_jobs.sh training|serving            # build + push + deploy
+#   ./infra/deploy_jobs.sh training|serving --execute  # ... and run it, waiting for the result
 #   PROJECT_ID=my-project REGION=us-east1 ./infra/deploy_jobs.sh training
 set -euo pipefail
 
 PIPELINE="${1:-}"
 EXECUTE="${2:-}"
-if [[ "${PIPELINE}" != "training" ]]; then
-  echo "Usage: $0 training [--execute]" >&2
+if [[ "${PIPELINE}" != "training" && "${PIPELINE}" != "serving" ]]; then
+  echo "Usage: $0 training|serving [--execute]" >&2
   exit 1
 fi
 
@@ -30,8 +30,10 @@ REGION="${REGION:-us-central1}"
 SA_EMAIL="${SA_NAME:-mle-challenge-sa}@${PROJECT_ID}.iam.gserviceaccount.com"
 AR_REPOSITORY="${AR_REPOSITORY:-mle-challenge}"
 BUCKET_ARTIFACTS="${GCP_BUCKET_ARTIFACTS:-${PROJECT_ID}-mle-artifacts}"
+BUCKET_INPUT="${GCP_BUCKET_INPUT:-${PROJECT_ID}-mle-input}"
 BQ_DATASET="${BQ_DATASET:-mle_challenge}"
 BQ_RAW_TABLE="${BQ_RAW_TABLE:-raw_flights}"
+BQ_PREDICTIONS_TABLE="${BQ_PREDICTIONS_TABLE:-predictions}"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TAG="${TAG:-$(date +%Y%m%d%H%M%S)}"
@@ -57,7 +59,7 @@ gcloud run jobs deploy "${JOB_NAME}" \
   --cpu=1 \
   --max-retries=0 \
   --task-timeout=900s \
-  --set-env-vars="DEPLOYMENT_MODE=gcp,GCP_PROJECT_ID=${PROJECT_ID},GCP_REGION=${REGION},GCP_BUCKET_ARTIFACTS=${BUCKET_ARTIFACTS},BQ_DATASET=${BQ_DATASET},BQ_RAW_TABLE=${BQ_RAW_TABLE}"
+  --set-env-vars="DEPLOYMENT_MODE=gcp,GCP_PROJECT_ID=${PROJECT_ID},GCP_REGION=${REGION},GCP_BUCKET_ARTIFACTS=${BUCKET_ARTIFACTS},GCP_BUCKET_INPUT=${BUCKET_INPUT},BQ_DATASET=${BQ_DATASET},BQ_RAW_TABLE=${BQ_RAW_TABLE},BQ_PREDICTIONS_TABLE=${BQ_PREDICTIONS_TABLE}"
 
 if [[ "${EXECUTE}" == "--execute" ]]; then
   log "Executing ${JOB_NAME} (waiting for completion)"
