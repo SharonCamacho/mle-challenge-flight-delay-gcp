@@ -273,3 +273,95 @@ uv run pytest tests/pipelines
 ```
 
 Result: 48 passed across `tests/pipelines` and `tests/model`.
+
+## Part V: Pipeline Control API
+
+`challenge/api/api.py` is a FastAPI service (Cloud Run **Service**) that acts as the
+control plane of the two pipelines: it triggers the Cloud Run Jobs, waits for them
+and exposes the results.
+
+### Endpoints
+
+| Method | Path | Behavior |
+|---|---|---|
+| `GET` | `/health` | `{"status": "ok"}` |
+| `POST` | `/pipeline/train` | Runs the training job synchronously; returns the model version and validation metrics |
+| `POST` | `/pipeline/predict` | Runs the serving job synchronously; returns the first 10 predictions |
+| `GET` | `/pipeline/predict/results` | Paginated read of the predictions table |
+
+`GET /pipeline/predict/results` accepts `page` (>= 1), `page_size` (1-1000) and the
+optional comma-separated filters `opera`, `tipovuelo` and `mes`
+(e.g. `?opera=Grupo+LATAM,Sky+Airline&mes=7,12`). It returns
+`total_predictions` (rows matching the filters), `predictions`, `page` and
+`page_size`. Each prediction has `OPERA`, `TIPOVUELO`, `MES` and `predicted_delay`.
+
+Example `POST /pipeline/train` response:
+
+```json
+{
+  "model_display_name": "delay-classifier",
+  "version": "c3ecad3b5bb8",
+  "pipeline_job_id": "projects/<project>/locations/us-central1/jobs/mle-training/executions/...",
+  "metrics": {"recall_delayed": 0.69, "precision_delayed": 0.25, "f1_delayed": 0.36,
+              "n_train": 45698, "n_validation": 22508}
+}
+```
+
+### Errors
+
+| Case | Status |
+|---|---|
+| `train` and `raw_flights` is empty | `422` |
+| `predict` and no model has been trained yet | `422` |
+| `mes` is not a list of integers between 1 and 12 | `422` |
+| A pipeline run fails | `500` with `{"error": ..., "details": ...}` |
+
+### How it works
+
+- **GCP mode:** the API runs the Cloud Run Job through the Cloud Run client library and
+  blocks until the execution finishes (up to 840 s; the service request timeout is
+  900 s). Version and metrics come from the `metadata.json` written by the training
+  job, so the response describes the model that was actually trained. Predictions are
+  read from BigQuery with parameterised queries (no string interpolation of filters).
+- **Local mode** (`make run-api-local`): the same endpoints run the pipelines
+  in-process and read `artifacts/predictions.csv`, so the whole system can be tried
+  without GCP.
+
+### Design decisions
+
+- The train and predict endpoints are plain `def`, not `async def`. They block while a
+  job runs, so FastAPI executes them in worker threads and `/health` stays responsive.
+- Results are cached for 30 seconds (and cleared after every `POST /pipeline/predict`).
+  The table only changes when the serving job runs, so repeated identical reads do not
+  hit BigQuery.
+- Reading results before the first serving run returns an empty page instead of an
+  error: the serving job creates the predictions table on its first run.
+
+### Deployment
+
+```bash
+./infra/deploy_api.sh            # MIN_INSTANCES=1 keeps one instance warm
+```
+
+Builds the image on Cloud Build, deploys the service with the single service account
+and public access, and prints the URL. The service receives the project, buckets,
+dataset and table names as environment variables; nothing is hardcoded.
+
+### Tests
+
+```bash
+make api-test                                          # 14 passed
+make stress-test STRESS_URL=<API_URL>                  # against the deployed service
+```
+
+Stress test (Locust, 100 users, 60 s, deployed service):
+
+| Metric | Result |
+|---|---|
+| Requests | 12,140 |
+| Failures | 0 (0.00%) |
+| Median / P95 / P99 | 110 ms / 220 ms / 590 ms |
+| Throughput | ~208 req/s |
+
+The maximum (about 4.3 s) happens while Cloud Run starts and scales instances at the
+beginning of the test.
