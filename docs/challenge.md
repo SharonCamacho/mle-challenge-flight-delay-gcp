@@ -368,3 +368,73 @@ Stress test (Locust, 100 users, 60 s, deployed service):
 
 The maximum (about 4.3 s) happens while Cloud Run starts and scales instances at the
 beginning of the test.
+
+## Part VI: Infrastructure & CI/CD
+
+### Infrastructure from scratch
+
+`infra/bootstrap.sh` provisions everything in a fresh GCP project (APIs, service
+account, buckets, BigQuery, Artifact Registry) and, since this part, **Workload
+Identity Federation** for GitHub Actions. It is idempotent and takes the project from
+`PROJECT_ID` or `gcloud config`; the repository allowed to deploy is read from the
+`origin` remote (or `GITHUB_REPOSITORY=owner/repo`).
+
+```bash
+./infra/bootstrap.sh       # infrastructure + Workload Identity Federation
+./infra/deploy_jobs.sh training && ./infra/deploy_jobs.sh serving
+./infra/deploy_api.sh      # the same scripts the CD workflow runs
+```
+
+Terraform is not provided: `bootstrap.sh` is the single source of truth for the
+infrastructure.
+
+### Continuous Integration (`.github/workflows/ci.yml`)
+
+**Triggers:** push to `develop`, pull requests to `main` and `develop`, and it is also
+called by the CD workflow (so a push to `main` is tested once, right before deploying).
+
+| Job | What it does |
+|---|---|
+| `test` | Installs dependencies with `uv` (cached), runs `ruff` on `challenge/`, then `make model-test`, `make pipelines-test` and `make api-test`; uploads the coverage and JUnit reports as an artifact |
+| `docker-build` | Builds `Dockerfile.training`, `Dockerfile.serving` and `Dockerfile.api` in parallel (nothing is pushed), so a broken image is caught before merging |
+
+The notebook is excluded from lint: it is the Data Scientist's exploratory work and is
+not part of the deployed code.
+
+### Continuous Delivery (`.github/workflows/cd.yml`)
+
+**Triggers:** push to `main` (and manual `workflow_dispatch`). Runs never overlap.
+
+1. `ci`: the CI workflow must pass first; a red build never reaches production.
+2. `deploy-jobs`: in parallel for `training` and `serving`, builds the image on Cloud
+   Build, pushes it to Artifact Registry and deploys the Cloud Run Job.
+3. `deploy-api`: after the jobs, builds and deploys the API service, then smoke-tests
+   `GET /health` on the deployed URL.
+
+The workflow runs the same `infra/deploy_*.sh` scripts used by hand, so a deployment
+from the pipeline and one from a laptop behave identically.
+
+### Authentication: Workload Identity Federation
+
+No service account key exists. GitHub issues a short-lived OIDC token per run and GCP
+exchanges it for credentials of the single challenge service account. The provider has
+an attribute condition that accepts tokens **only from this repository**, so no other
+repository can impersonate the account.
+
+### GitHub configuration
+
+Repository **variables** (not secrets, there is nothing secret to store), printed at the
+end of `bootstrap.sh`:
+
+| Variable | Value |
+|---|---|
+| `GCP_PROJECT_ID` | GCP project ID |
+| `GCP_REGION` | e.g. `us-central1` |
+| `GCP_SERVICE_ACCOUNT` | the challenge service account email |
+| `GCP_WORKLOAD_IDENTITY_PROVIDER` | full provider resource name |
+
+### Workflow location
+
+GitHub only runs workflows stored in `.github/workflows/`, so the real `ci.yml` and
+`cd.yml` live there. The empty `workflows/` folder at the repository root, part of the
+original challenge layout, is left untouched.
