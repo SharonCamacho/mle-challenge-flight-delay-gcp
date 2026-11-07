@@ -4,17 +4,70 @@ A machine learning solution for predicting flight delays, featuring a modular ar
 
 ## Project Overview
 
-This project implements an end-to-end flight delay prediction workflow, covering data preprocessing, model training, artifact persistence, and prediction.
+This project productionizes a Data Scientist's flight-delay notebook (SCL airport) into a
+cloud-native ML system on GCP: raw CSV data, automated training and batch inference
+pipelines, and an API that orchestrates both, deployed continuously with GitHub Actions.
 
-The solution supports both local execution and GCP integration, with interchangeable data and artifact storage backends.
+### Architecture
+
+```
+                    ┌────────────────────────── GitHub Actions ──────────────────────────┐
+                    │  CI: lint + tests + image builds     CD (on main): build + deploy  │
+                    └──────────────────────────────────┬──────────────────────────────────┘
+                                                       │ keyless (Workload Identity Federation)
+                                                       ▼
+ ┌──────────────┐  POST /pipeline/train    ┌─────────────────────┐   reads    ┌────────────────────┐
+ │  API client  │ ───────────────────────▶ │ Cloud Run Service   │ ─────────▶ │ BigQuery           │
+ │              │  POST /pipeline/predict  │ (FastAPI, control   │            │  raw_flights       │
+ │              │  GET  .../results        │  plane)             │ ◀───────── │  predictions       │
+ └──────────────┘                          └─────────┬───────────┘   reads    └────────────────────┘
+                                                     │ runs and waits               ▲        ▲
+                                    ┌────────────────┴───────────────┐              │        │
+                                    ▼                                ▼         writes│        │reads
+                          ┌──────────────────┐             ┌──────────────────┐      │        │
+                          │ Cloud Run Job    │             │ Cloud Run Job    │──────┘        │
+                          │ training         │             │ serving          │               │
+                          └───────┬──────────┘             └─────────┬────────┘               │
+                      saves model │ + metadata.json      loads latest│ model     ┌────────────┴───┐
+                                  ▼                                  ▼           │ Cloud Storage  │
+                          ┌─────────────────────────────────────────────┐        │ input CSVs     │
+                          │ Cloud Storage: <run_id>/model.joblib        │        └────────────────┘
+                          │ latest.txt, <run_id>/metadata.json          │
+                          └─────────────────────────────────────────────┘
+```
+
+One service account runs everything. Each pipeline is a Cloud Run **Job** (finite tasks,
+billed only while they run); only the control API is a **Service**.
+
+### Repository map
+
+| Path | Purpose |
+|---|---|
+| `challenge/model.py`, `config.py` | `DelayModel` and environment-based configuration (Part I) |
+| `challenge/connectors/` | Local, GCS and BigQuery implementations of the reader and artifact store |
+| `challenge/training.py`, `serving.py` | The two pipelines (Parts III and IV) |
+| `challenge/api/` | Control API (Part V) |
+| `infra/` | `bootstrap.sh`, `deploy_jobs.sh`, `deploy_api.sh`, `cloudbuild.yaml` (Parts II and VI) |
+| `.github/workflows/` | CI and CD (Part VI) |
+| `Dockerfile.{training,serving,api}` | One image per component |
+
+The same code runs locally (no credentials) and on GCP; `DEPLOYMENT_MODE` selects the
+backends.
 
 ## Setup
 
 Requirements: Python 3.12 (managed by `uv`) and [`uv`](https://docs.astral.sh/uv/).
 
 ```bash
-make install       # uv sync --all-extras
-make model-test    # Part I tests
+make install          # uv sync --all-extras
+make model-test       # Part I tests
+make pipelines-test   # pipeline tests
+make api-test         # API tests
+
+# Whole system locally, no GCP credentials needed:
+make training-local   # trains and writes artifacts/
+make serving-local    # scores data/serving_input.csv -> artifacts/predictions.csv
+make run-api-local    # API on http://127.0.0.1:8000
 ```
 
 Runtime configuration is read from environment variables (`challenge/config.py`).
@@ -361,12 +414,12 @@ Stress test (Locust, 100 users, 60 s, deployed service):
 
 | Metric | Result |
 |---|---|
-| Requests | 12,140 |
+| Requests | 13,633 |
 | Failures | 0 (0.00%) |
-| Median / P95 / P99 | 110 ms / 220 ms / 590 ms |
-| Throughput | ~208 req/s |
+| Median / P95 / P99 | 110 ms / 220 ms / 510 ms |
+| Throughput | ~229 req/s |
 
-The maximum (about 4.3 s) happens while Cloud Run starts and scales instances at the
+The maximum (about 2.1 s) happens while Cloud Run starts and scales instances at the
 beginning of the test.
 
 ## Part VI: Infrastructure & CI/CD
@@ -404,6 +457,7 @@ not part of the deployed code.
 ### Continuous Delivery (`.github/workflows/cd.yml`)
 
 **Triggers:** push to `main` (and manual `workflow_dispatch`). Runs never overlap.
+Changes that only touch `docs/` or Markdown files do not trigger a deployment.
 
 1. `ci`: the CI workflow must pass first; a red build never reaches production.
 2. `deploy-jobs`: in parallel for `training` and `serving`, builds the image on Cloud
@@ -433,8 +487,73 @@ end of `bootstrap.sh`:
 | `GCP_SERVICE_ACCOUNT` | the challenge service account email |
 | `GCP_WORKLOAD_IDENTITY_PROVIDER` | full provider resource name |
 
+### Verification of the first deployment
+
+The first run of the CD workflow (merge of `develop` into `main`) completed successfully
+and deployed the whole system:
+
+| Job | Result |
+|---|---|
+| Tests (lint and unit tests) | passed in 40 s |
+| Image builds (training, serving, api) | passed, about 3 to 4 minutes each, in parallel |
+| Deploy `serving` job / `training` job | passed, deployed in parallel |
+| Deploy API service (with `/health` smoke test) | passed |
+| Whole run | about 15 minutes |
+
+Checks run afterwards against the service that the CD deployed:
+
+| Check | Result |
+|---|---|
+| `GET /health` | `200 {"status": "ok"}` |
+| `POST /pipeline/train` | `200`, new version with recall 0.69 and F1 0.36 (about 3.5 minutes) |
+| `POST /pipeline/predict` | `200`, 100 predictions in total, first 10 returned |
+| `GET /pipeline/predict/results?opera=Grupo+LATAM,Sky+Airline&mes=7,12` | `200`, 1 matching row |
+| `GET /pipeline/predict/results?mes=abc` | `422` |
+| `make stress-test` (100 users, 60 s) | 13,633 requests, 0 failures, exit code 0 |
+
+The CI/CD runs report a few annotations: warnings that the GitHub-provided actions
+(`actions/checkout@v4`, `astral-sh/setup-uv@v5`, `docker/*`) still target Node.js 20 and
+run on Node.js 24, and that `ubuntu-latest` will move to a newer image. None of them
+affects the result.
+
 ### Workflow location
 
 GitHub only runs workflows stored in `.github/workflows/`, so the real `ci.yml` and
 `cd.yml` live there. The empty `workflows/` folder at the repository root, part of the
 original challenge layout, is left untouched.
+
+## Conclusions
+
+### Decisions worth highlighting
+
+- **Class balancing decides model quality.** Without `scale_pos_weight` both candidate
+  models predict almost only "no delay" (recall 0.01); with it recall reaches 0.69.
+  XGBoost and Logistic Regression perform the same, so XGBoost was kept for its native
+  feature importance.
+- **I/O is injected, not hardcoded.** `DelayModel` receives a reader and an artifact
+  store, so the same code runs locally, on GCS and on BigQuery, and every connector is
+  unit-tested with mocks.
+- **Jobs for batch work, a service for control.** Training and serving are finite tasks,
+  so they are Cloud Run Jobs; the API only orchestrates them and reads results.
+- **One service account, no keys.** Deployments, jobs, builds and CD all use the same
+  identity; GitHub reaches it through Workload Identity Federation limited to this
+  repository.
+- **Reproducible infrastructure.** `bootstrap.sh` is idempotent and builds everything in a
+  fresh project; the same `deploy_*.sh` scripts are used by hand and by the CD.
+- **No secrets or project identifiers in the repository.** Names are derived at run time
+  and the CD reads its configuration from repository variables.
+
+### Known limitations
+
+- The API is public and unauthenticated, as the challenge requires for evaluation. In
+  production it would sit behind IAM or an API gateway, because `POST /pipeline/train`
+  starts a billable job.
+- `train` and `predict` are synchronous and take from about 1 to 3.5 minutes (container cold start plus
+  the job), which can exceed the timeout of some clients. Starting the job and polling a
+  status endpoint would be more robust.
+- Concurrent training runs would race on `latest.txt`. A lock or a registry with promotion
+  would be needed beyond this scope.
+- The model uses only the top 10 features (the brief did not ask for improvements); there
+  is no drift monitoring or scheduled retraining.
+- Terraform is not provided; `bootstrap.sh` covers the infrastructure.
+- `test_model_predict` relies on `test_model_fit` running first (see Part I).

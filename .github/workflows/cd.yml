@@ -3,6 +3,10 @@ name: Continuous Delivery
 on:
   push:
     branches: [main]
+    # Documentation-only changes do not need a deployment.
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
   workflow_dispatch:
 
 permissions:
