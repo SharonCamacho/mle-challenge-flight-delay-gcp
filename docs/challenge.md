@@ -98,3 +98,83 @@ make model-test
 ```
 
 Result: 40 passed (model, config, local/GCS/BigQuery connectors and the GCP mixin).
+
+## Part III: Training Pipeline
+
+`challenge/training.py` is the entry point of a Cloud Run Job. It reads the raw
+flights, trains the `DelayModel`, evaluates it and stores the artifact.
+
+### Steps
+
+| Step | What it does |
+|---|---|
+| `step_load_data` | `model.load_data()` through the injected reader: BigQuery (`raw_flights`) in `gcp` mode, `data/data.csv` in `local` mode |
+| `step_preprocess` | `model.preprocess(..., target_column="delay")` |
+| `step_train` | Splits the data (67% train / 33% validation, stratified, `random_state=42`), fits the model and returns validation metrics |
+| `step_save` | `model.save()` to GCS (or `artifacts/` locally) and writes `metadata.json` next to the model |
+
+`main()` chains the four steps and returns the artifact URI. Each step is a plain
+function that receives the model, so each one is unit-tested in isolation, and
+`main()` only decides which reader and store to inject based on `DEPLOYMENT_MODE`.
+
+### Artifacts and versioning
+
+Every run gets a 12-character `run_id` that is the model version:
+
+```
+gs://<project>-mle-artifacts/
+    latest.txt                 <- run_id of the most recent run
+    <run_id>/model.joblib
+    <run_id>/metadata.json     <- {"version": ..., "metrics": {...}}
+```
+
+`metadata.json` is what the control API (Part V) will return from
+`POST /pipeline/train`. Old versions are kept, so a previous model can be restored
+by loading its `run_id`.
+
+### Evaluation
+
+The model is trained on the training split only, and the metrics come from the
+held-out split, so they describe exactly the artifact that is stored. Reference run
+(local and Cloud Run Job gave identical numbers):
+
+| Metric (delayed class) | Value |
+|---|---|
+| Recall | 0.69 |
+| Precision | 0.25 |
+| F1 | 0.36 |
+
+Precision is low by design: class balancing trades precision for recall, which is
+the acceptance criterion of this challenge.
+
+### Deployment
+
+The image is built on **Cloud Build**, so no local Docker is needed, and it runs as
+the same single service account used for the rest of the infrastructure.
+
+```bash
+./infra/bootstrap.sh                          # once: APIs, service account, buckets, tables
+./infra/deploy_jobs.sh training --execute     # build, push, deploy and run the job
+```
+
+- `Dockerfile.training`: `python:3.12-slim`, `uv` pinned, dependencies installed
+  from `uv.lock` (`--frozen`) in a separate layer so code changes rebuild fast.
+- `infra/cloudbuild.yaml`: builds and pushes the image to Artifact Registry.
+- `infra/deploy_jobs.sh`: builds, then `gcloud run jobs deploy` with the service
+  account and environment variables (project, bucket, dataset). The project ID is
+  taken from the environment or `gcloud config`, never hardcoded.
+
+It is a Cloud Run **Job** (not a Service) because training is a finite task: it
+needs no HTTP server, runs longer than a typical request and is billed only while
+it executes.
+
+### Tests
+
+```bash
+make training-local        # full pipeline locally, no GCP credentials
+uv run pytest tests/pipelines/test_training.py
+```
+
+Note: the provided `tests/pipelines/test_training.py` used `FEATURES_COLS` without
+importing it (a `NameError` for any implementation), so the missing
+`from challenge.model import FEATURES_COLS` line was added. No test logic was changed.
