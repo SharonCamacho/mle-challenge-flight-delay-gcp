@@ -108,22 +108,26 @@ if ! bq --project_id="${PROJECT_ID}" show --dataset "${PROJECT_ID}:${BQ_DATASET}
 fi
 
 # --replace hace la carga idempotente (sobrescribe la tabla).
-# --autodetect conserva los nombres originales de columna (Fecha-I, AÑO, ...),
-# que el modelo espera tal cual vienen en el CSV.
+# Esquema explícito: --autodetect falla porque Vlo-I / Vlo-O son números de vuelo
+# mezclados ("166.0", letras, etc.). Se conservan los nombres originales de columna
+# (Fecha-I, AÑO, ...), que el modelo espera tal cual vienen en el CSV.
+RAW_SCHEMA='Fecha-I:DATETIME,Vlo-I:STRING,Ori-I:STRING,Des-I:STRING,Emp-I:STRING,Fecha-O:DATETIME,Vlo-O:STRING,Ori-O:STRING,Des-O:STRING,Emp-O:STRING,DIA:INTEGER,MES:INTEGER,AÑO:INTEGER,DIANOM:STRING,TIPOVUELO:STRING,OPERA:STRING,SIGLAORI:STRING,SIGLADES:STRING'
+SERVING_SCHEMA='OPERA:STRING,TIPOVUELO:STRING,MES:INTEGER'
+
 load_table() {
-  local table="$1" blob="$2"
+  local table="$1" blob="$2" schema="$3"
   bq --project_id="${PROJECT_ID}" --location="${REGION}" load \
     --source_format=CSV \
     --skip_leading_rows=1 \
-    --autodetect \
     --replace \
     "${BQ_DATASET}.${table}" \
-    "gs://${BUCKET_INPUT}/${blob}"
+    "gs://${BUCKET_INPUT}/${blob}" \
+    "${schema}"
 }
 
 log "Cargando tablas"
-load_table "${BQ_RAW_TABLE}"     "data.csv"
-load_table "${BQ_SERVING_TABLE}" "serving_input.csv"
+load_table "${BQ_RAW_TABLE}"     "data.csv"          "${RAW_SCHEMA}"
+load_table "${BQ_SERVING_TABLE}" "serving_input.csv" "${SERVING_SCHEMA}"
 
 # ---------------------------------------------------------------------------
 # 5. Artifact Registry (imágenes Docker de api, training y serving)
