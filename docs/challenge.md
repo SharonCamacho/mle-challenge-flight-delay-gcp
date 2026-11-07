@@ -301,11 +301,14 @@ Example `POST /pipeline/train` response:
 {
   "model_display_name": "delay-classifier",
   "version": "c3ecad3b5bb8",
-  "pipeline_job_id": "projects/<project>/locations/us-central1/jobs/mle-training/executions/...",
+  "pipeline_job_id": "mle-training-hvgdq",
   "metrics": {"recall_delayed": 0.69, "precision_delayed": 0.25, "f1_delayed": 0.36,
               "n_train": 45698, "n_validation": 22508}
 }
 ```
+
+`pipeline_job_id` is the short Cloud Run execution name (not the full resource path,
+which would expose the project ID through a public endpoint).
 
 ### Errors
 

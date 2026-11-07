@@ -74,7 +74,7 @@ def post_pipeline_train() -> dict:
     return {
         "model_display_name": MODEL_DISPLAY_NAME,
         "version": metadata.get("version"),
-        "pipeline_job_id": job.name,
+        "pipeline_job_id": _execution_id(job),
         "metrics": metadata.get("metrics", {}),
     }
 
@@ -91,7 +91,7 @@ def post_pipeline_predict() -> dict:
     job = _run_pipeline("serving")
     _clear_cache()
     result = _query_predictions(1, PREDICT_PREVIEW_SIZE, None, None, None)
-    return {"pipeline_job_id": job.name, **result}
+    return {"pipeline_job_id": _execution_id(job), **result}
 
 
 @app.get("/pipeline/predict/results", status_code=200)
@@ -129,6 +129,15 @@ def _run_pipeline(pipeline: str) -> Any:
         ) from error
 
 
+def _execution_id(job: Any) -> str:
+    """Return the short execution name (e.g. ``mle-training-hvgdq``).
+
+    The full Cloud Run resource path embeds the GCP project ID, which this public
+    API should not expose.
+    """
+    return str(job.name).rsplit("/", 1)[-1]
+
+
 def _submit_and_wait(pipeline: str) -> Any:
     """Run the ``training`` or ``serving`` pipeline and wait until it finishes.
 
@@ -139,7 +148,7 @@ def _submit_and_wait(pipeline: str) -> Any:
 
     if settings.deployment_mode != "gcp":
         {"training": training, "serving": serving}[pipeline].main()
-        return SimpleNamespace(name=f"local/{pipeline}")
+        return SimpleNamespace(name=f"local-{pipeline}")
 
     env_var, default = _JOBS[pipeline]
     job_name = os.environ.get(env_var, default)
